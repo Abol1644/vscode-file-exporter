@@ -1,395 +1,258 @@
 import * as vscode from 'vscode';
-import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 
-// Common folders to skip during directory traversal
-const IGNORED_DIRS = new Set([
-  'node_modules',
-  '.git',
-  '.svn',
-  '.hg',
-  'dist',
-  'build',
-  'out',
-  '.next',
-  '.cache'
-]);
+import { Commands, SIDEBAR_VIEW_ID } from './constants';
+import {
+  copyContentToClipboard,
+  describeSkips
+} from './services/contentClipboardService';
+import { describeBackend, copyUrisToOsClipboard } from './services/osClipboardService';
+import { describeExportSkips, exportToDesktop } from './services/desktopExportService';
+import { resolveTargetFiles } from './utils/fileScanner';
+import { ExporterNode, ExporterTreeDataProvider } from './providers/exporterTreeDataProvider';
 
-// Common binary extensions to skip when copying text to clipboard
-const BINARY_EXTENSIONS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.ico', '.svg', '.webp',
-  '.mp4', '.mp3', '.wav', '.pdf', '.zip', '.tar', '.gz',
-  '.exe', '.dll', '.so', '.dylib', '.bin', '.wasm', '.woff', '.woff2'
-]);
+/**
+ * Files chosen for an action.
+ *
+ * The same three commands are reachable from the sidebar toolbar, the Explorer
+ * context menu and the editor tab context menu, so the source of the files differs
+ * per invocation site:
+ *
+ *  - Sidebar toolbar: the ticked items in the tree.
+ *  - Explorer context menu: the Explorer selection. VS Code passes the clicked
+ *    item as the first argument and the whole multi-selection as the second.
+ *  - Editor tab context menu: the open editor tabs.
+ */
+async function resolveTargets(
+  provider: ExporterTreeDataProvider,
+  clicked?: vscode.Uri,
+  selected?: vscode.Uri[]
+): Promise<vscode.Uri[]> {
+  // Editor tab right-click passes no URIs at all.
+  if (!clicked && (!selected || selected.length === 0)) {
+    const checked = provider.getCheckedUris();
+    if (checked.length > 0) {
+      return checked;
+    }
+    return provider.getOpenTabUris();
+  }
+
+  const explicit = selected && selected.length > 0 ? selected : clicked ? [clicked] : [];
+  return resolveTargetFiles(explicit);
+}
+
+/** A user-facing error that should not surface as a raw stack trace. */
+function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
 
 export function activate(context: vscode.ExtensionContext) {
+  const provider = new ExporterTreeDataProvider();
 
-  // 1. Copy open files to clipboard
-  context.subscriptions.push(
-    vscode.commands.registerCommand('fileExporter.copyOpenFilesToClipboard', async () => {
-      const uris = getOpenEditorUris();
-      if (uris.length === 0) {
-        vscode.window.showInformationMessage('No open file tabs found.');
-        return;
-      }
-      await copyFilesToClipboard(uris);
-    })
-  );
-
-  // 2. Copy selected Explorer files/folders to clipboard
-  context.subscriptions.push(
-    vscode.commands.registerCommand('fileExporter.copySelectionToClipboard', async (clickedUri: vscode.Uri, allSelectedUris: vscode.Uri[]) => {
-      const targets = getExplorerTargets(clickedUri, allSelectedUris);
-      if (targets.length === 0) {
-        vscode.window.showWarningMessage('No files or folders selected.');
-        return;
-      }
-      const files = await resolveAllFiles(targets);
-      await copyFilesToClipboard(files);
-    })
-  );
-
-  // 3. Export open files to Desktop
-  context.subscriptions.push(
-    vscode.commands.registerCommand('fileExporter.exportOpenFilesToDesktop', async () => {
-      const uris = getOpenEditorUris();
-      if (uris.length === 0) {
-        vscode.window.showInformationMessage('No open file tabs found.');
-        return;
-      }
-      await exportFilesToDesktop(uris);
-    })
-  );
-
-  // 4. Export selected Explorer files/folders to Desktop
-  context.subscriptions.push(
-    vscode.commands.registerCommand('fileExporter.exportSelectionToDesktop', async (clickedUri: vscode.Uri, allSelectedUris: vscode.Uri[]) => {
-      const targets = getExplorerTargets(clickedUri, allSelectedUris);
-      if (targets.length === 0) {
-        vscode.window.showWarningMessage('No files or folders selected.');
-        return;
-      }
-      await exportItemsToDesktop(targets);
-    })
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Core Logic
-// ---------------------------------------------------------------------------
-
-/**
- * Returns URIs of all currently open editor tabs across all tab groups.
- */
-function getOpenEditorUris(): vscode.Uri[] {
-  const uris: vscode.Uri[] = [];
-  for (const group of vscode.window.tabGroups.all) {
-    for (const tab of group.tabs) {
-      const input = tab.input;
-      // Only these two input kinds carry a single document URI. TabInputTextDiff
-      // is a side-by-side view of two documents and exposes no `uri`, so it is
-      // deliberately excluded rather than dereferenced.
-      if (
-        (input instanceof vscode.TabInputText || input instanceof vscode.TabInputCustom) &&
-        input.uri
-      ) {
-        uris.push(input.uri);
-      }
-    }
-  }
-
-  // Deduplicate: the same file can be open in several groups/tabs.
-  const seen = new Set<string>();
-  return uris.filter(uri => {
-    if (uri.scheme !== 'file') return false;
-    if (seen.has(uri.fsPath)) return false;
-    seen.add(uri.fsPath);
-    return true;
+  const treeView = vscode.window.createTreeView(SIDEBAR_VIEW_ID, {
+    treeDataProvider: provider,
+    // Selection is tracked per file in the provider, so VS Code's own
+    // parent/child propagation would fight it. Taking it over means ticking a
+    // folder expands to every file beneath it regardless of whether the children
+    // have been fetched yet.
+    manageCheckboxStateManually: true
   });
-}
 
-/**
- * Handles VS Code passing the clicked item as 1st arg and multi-selection as 2nd arg.
- */
-function getExplorerTargets(clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]): vscode.Uri[] {
-  if (allSelectedUris && allSelectedUris.length > 0) {
-    return allSelectedUris;
-  }
-  if (clickedUri) {
-    return [clickedUri];
-  }
-  return [];
-}
+  context.subscriptions.push(treeView, provider);
 
-/**
- * Recursively inspects URIs and returns a flat list of actual file URIs.
- */
-async function resolveAllFiles(uris: vscode.Uri[]): Promise<vscode.Uri[]> {
-  const fileUris: vscode.Uri[] = [];
+  // Keep the Active Tabs branch in step with the editor.
+  context.subscriptions.push(
+    vscode.window.tabGroups.onDidChangeTabs(() => {
+      provider.refreshOpenTabs();
+    })
+  );
 
-  for (const uri of uris) {
-    try {
-      const stat = await fs.promises.stat(uri.fsPath);
-      if (stat.isDirectory()) {
-        await walkDir(uri.fsPath, fileUris);
-      } else if (stat.isFile()) {
-        fileUris.push(uri);
-      }
-    } catch {
-      // Skip inaccessible paths
-    }
-  }
+  // A created or removed workspace folder changes the Workspace Explorer branch.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      provider.refreshOpenTabs();
+    })
+  );
 
-  return fileUris;
-}
-
-/**
- * Depth-first collection of files under a directory, pruning ignored folders.
- */
-async function walkDir(dirPath: string, result: vscode.Uri[]) {
-  const baseName = path.basename(dirPath);
-  if (IGNORED_DIRS.has(baseName)) {
-    return;
-  }
-
-  let entries: fs.Dirent[];
-  try {
-    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
-  } catch {
-    // An unreadable directory (permissions, broken symlink) must not abort the
-    // whole export; skip it and keep going.
-    return;
-  }
-
-  for (const entry of entries) {
-    const fullPath = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      if (!IGNORED_DIRS.has(entry.name)) {
-        await walkDir(fullPath, result);
-      }
-    } else if (entry.isFile()) {
-      result.push(vscode.Uri.file(fullPath));
-    }
-  }
-}
-
-/**
- * Picks a Markdown fence long enough that the file's own content cannot close it.
- */
-function fenceFor(content: string): string {
-  let longestRun = 0;
-  for (const match of content.matchAll(/`+/g)) {
-    longestRun = Math.max(longestRun, match[0].length);
-  }
-  return '`'.repeat(Math.max(3, longestRun + 1));
-}
-
-/**
- * Formats file contents into Markdown code blocks and writes to clipboard.
- */
-async function copyFilesToClipboard(fileUris: vscode.Uri[]) {
-  await vscode.window.withProgress(
-    {
-      location: vscode.ProgressLocation.Notification,
-      title: 'Exporting files to clipboard...',
-      cancellable: false
-    },
-    async (progress) => {
-      let output = '';
-      let processedCount = 0;
-      let skippedBinary = 0;
-
-      for (const uri of fileUris) {
-        const ext = path.extname(uri.fsPath).toLowerCase();
-        if (BINARY_EXTENSIONS.has(ext)) {
-          skippedBinary++;
+  context.subscriptions.push(
+    treeView.onDidChangeCheckboxState((event) => {
+      // TreeCheckboxChangeEvent exposes a flat [item, newState] tuple list rather
+      // than separate checked/unchecked collections.
+      const checked: ExporterNode[] = [];
+      const unchecked: ExporterNode[] = [];
+      for (const [node, state] of event.items) {
+        if (!isExporterNode(node)) {
           continue;
         }
+        if (state === vscode.TreeItemCheckboxState.Checked) {
+          checked.push(node);
+        } else {
+          unchecked.push(node);
+        }
+      }
+      provider.applyCheckboxChanges(checked, unchecked).catch((error: unknown) => {
+        void vscode.window.showErrorMessage(`Selection failed: ${describeError(error)}`);
+      });
+    })
+  );
 
-        try {
-          const content = await fs.promises.readFile(uri.fsPath, 'utf8');
-          const relPath = vscode.workspace.asRelativePath(uri, true);
-          const lang = ext.replace('.', '') || 'text';
-          const fence = fenceFor(content);
+  // Seed the branch with whatever is already open at activation time.
+  provider.refreshOpenTabs();
 
-          output += `### File: ${relPath}\n${fence}${lang}\n${content}\n${fence}\n\n`;
-          processedCount++;
-        } catch {
-          // If file reading fails (e.g. strict binary disguised as text), ignore
+  // -- Copy file contents to the clipboard as Markdown -------------------
+  context.subscriptions.push(
+    vscode.commands.registerCommand(Commands.copyContent, async (clicked?: vscode.Uri, selected?: vscode.Uri[]) => {
+      try {
+        const targets = await resolveTargets(provider, clicked, selected);
+        if (targets.length === 0) {
+          void vscode.window.showInformationMessage(
+            'Nothing to copy. Tick files in the File Exporter view, open some tabs, or select files in the Explorer.'
+          );
+          return;
         }
 
-        progress.report({ increment: 100 / fileUris.length });
-      }
+        const result = await copyContentToClipboard(targets);
+        if (!result || result.copied === 0) {
+          const detail = result ? describeSkips(result) : '';
+          void vscode.window.showWarningMessage(
+            `No readable text files found${detail ? detail : '.'}`
+          );
+          return;
+        }
 
-      if (processedCount === 0) {
-        vscode.window.showWarningMessage('No readable text files found to copy.');
-        return;
+        void vscode.window.showInformationMessage(
+          `Copied ${result.copied} file(s) to the clipboard as Markdown${describeSkips(result)}`
+        );
+      } catch (error) {
+        void vscode.window.showErrorMessage(`Copy failed: ${describeError(error)}`);
       }
+    })
+  );
 
-      await vscode.env.clipboard.writeText(output.trim());
-      const binaryMsg = skippedBinary > 0 ? ` (${skippedBinary} binary files skipped)` : '';
-      vscode.window.showInformationMessage(`Copied ${processedCount} file(s) to clipboard!${binaryMsg}`);
-    }
+  // -- Copy the files themselves to the OS clipboard ----------------------
+  context.subscriptions.push(
+    vscode.commands.registerCommand(Commands.copyFiles, async (clicked?: vscode.Uri, selected?: vscode.Uri[]) => {
+      try {
+        const targets = await resolveTargets(provider, clicked, selected);
+        if (targets.length === 0) {
+          void vscode.window.showInformationMessage('Nothing to copy. Tick files or select them in the Explorer.');
+          return;
+        }
+
+        const outcome = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'Copying files to the system clipboard...',
+            cancellable: false
+          },
+          async () => copyUrisToOsClipboard(targets)
+        );
+
+        if (outcome.native) {
+          void vscode.window.showInformationMessage(
+            `Copied ${targets.length} file(s) via ${describeBackend(outcome.backend)}. Paste into Explorer or Finder.`
+          );
+        } else {
+          const choice = await vscode.window.showWarningMessage(
+            `Could not place files on the system clipboard, so their paths were copied instead. ${outcome.detail}`,
+            'Copy paths again'
+          );
+          if (choice === 'Copy paths again') {
+            await vscode.env.clipboard.writeText(targets.map((uri) => uri.fsPath).join('\n'));
+          }
+        }
+      } catch (error) {
+        void vscode.window.showErrorMessage(`Copy failed: ${describeError(error)}`);
+      }
+    })
+  );
+
+  // -- Export to the Desktop ---------------------------------------------
+  context.subscriptions.push(
+    vscode.commands.registerCommand(Commands.exportToDesktop, async (clicked?: vscode.Uri, selected?: vscode.Uri[]) => {
+      try {
+        const targets = await resolveTargets(provider, clicked, selected);
+        if (targets.length === 0) {
+          void vscode.window.showInformationMessage('Nothing to export. Tick files or select them in the Explorer.');
+          return;
+        }
+
+        const result = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'Exporting to the Desktop...',
+            cancellable: false
+          },
+          async (progress) => {
+            progress.report({ message: `${targets.length} item(s)` });
+            return exportToDesktop(targets);
+          }
+        );
+
+        if (result.copied === 0) {
+          void vscode.window.showWarningMessage(`Nothing was written${describeExportSkips(result)}`);
+          return;
+        }
+
+        const choice = await vscode.window.showInformationMessage(
+          `Exported ${result.copied} file(s) to ${result.folder}${describeExportSkips(result)}`,
+          'Open Folder'
+        );
+        if (choice === 'Open Folder') {
+          // env.openExternal() on a directory hands off to Explorer/Finder and
+          // loses the editor context, so open a VS Code window instead.
+          await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(result.folder));
+        }
+      } catch (error) {
+        void vscode.window.showErrorMessage(`Export failed: ${describeError(error)}`);
+      }
+    })
+  );
+
+  // -- View toolbar actions ----------------------------------------------
+  context.subscriptions.push(
+    vscode.commands.registerCommand(Commands.refreshList, () => {
+      provider.refreshOpenTabs();
+      void vscode.window.showInformationMessage('File Exporter list refreshed.');
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(Commands.toggleSelectAll, async () => {
+      // Toggling means "select everything unless everything is already ticked".
+      // Counting what the tree can reach is async, because a collapsed folder has
+      // not been scanned yet.
+      const everything = [
+        ...provider.getOpenTabUris(),
+        ...(vscode.workspace.workspaceFolders ?? []).flatMap((folder) =>
+          vscode.workspace.findFiles(new vscode.RelativePattern(folder, '**/*'))
+        )
+      ];
+      const allSelected = everything.length > 0 && provider.getCheckedCount() >= everything.length;
+      await provider.setAllChecked(!allSelected);
+      void vscode.window.showInformationMessage(
+        allSelected ? 'Cleared the selection.' : 'Selected every file in the list.'
+      );
+    })
+  );
+
+  // Exposed for tests and for the smoke harness.
+  (context as vscode.ExtensionContext & { fileExporterProvider?: ExporterTreeDataProvider }).fileExporterProvider =
+    provider;
+}
+
+/** Type guard used by the checkbox handler and the tests. */
+export function isExporterNode(value: unknown): value is ExporterNode {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as ExporterNode).id === 'string' &&
+    typeof (value as ExporterNode).kind === 'string'
   );
 }
 
-/**
- * Gets the user's Desktop directory path across OS platforms.
- */
-function getDesktopPath(): string {
-  const home = os.homedir();
-  const desktop = path.join(home, 'Desktop');
-  if (fs.existsSync(desktop)) {
-    return desktop;
-  }
-  // Fallback for OneDrive mapped Desktops on Windows
-  const oneDriveDesktop = path.join(home, 'OneDrive', 'Desktop');
-  if (fs.existsSync(oneDriveDesktop)) {
-    return oneDriveDesktop;
-  }
-  return home;
+export function deactivate() {
+  // Everything is registered on context.subscriptions and disposed by VS Code.
 }
-
-/**
- * Creates a fresh, uniquely named export folder on the Desktop.
- *
- * The timestamp is only second-granular, so two exports started in the same
- * second would otherwise target the same directory and silently overwrite each
- * other. Probe for a free name instead.
- */
-async function createExportDir(): Promise<string> {
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const desktop = getDesktopPath();
-
-  let targetDir = path.join(desktop, `VSCode_Export_${timestamp}`);
-  let suffix = 1;
-  while (fs.existsSync(targetDir)) {
-    targetDir = path.join(desktop, `VSCode_Export_${timestamp}_${suffix++}`);
-  }
-
-  await fs.promises.mkdir(targetDir, { recursive: true });
-  return targetDir;
-}
-
-/**
- * Exports a list of open file URIs to Desktop in a timestamped folder.
- */
-async function exportFilesToDesktop(fileUris: vscode.Uri[]) {
-  const targetDir = await createExportDir();
-
-  let copied = 0;
-  for (const uri of fileUris) {
-    const relPath = vscode.workspace.asRelativePath(uri, false);
-    let destPath = path.join(targetDir, relPath);
-
-    if (!isInsideDir(targetDir, destPath)) {
-      // The workspace-relative path escaped the export folder, which happens for
-      // files outside the workspace: in a multi-root workspace VS Code returns a
-      // '../other/file.txt' style path, and with no workspace at all it returns
-      // an absolute path. Fall back to the bare filename so the file still lands
-      // inside the export folder.
-      destPath = path.join(targetDir, path.basename(uri.fsPath));
-      if (!isInsideDir(targetDir, destPath)) continue;
-    }
-
-    if (await safeCopyFile(uri.fsPath, destPath)) copied++;
-  }
-
-  showDesktopExportSuccess(targetDir, copied);
-}
-
-/**
- * Copies selected files/folders from Explorer to Desktop, maintaining tree structure.
- */
-async function exportItemsToDesktop(targets: vscode.Uri[]) {
-  const targetDir = await createExportDir();
-
-  let copied = 0;
-  for (const uri of targets) {
-    const itemName = path.basename(uri.fsPath);
-    const destPath = path.join(targetDir, itemName);
-    // basename() cannot contain a separator, but guard anyway so a crafted name
-    // can never write outside the export folder.
-    if (!isInsideDir(targetDir, destPath)) continue;
-
-    try {
-      const stat = await fs.promises.stat(uri.fsPath);
-      if (stat.isDirectory()) {
-        await copyDirectoryRecursive(uri.fsPath, destPath);
-        copied++;
-      } else if (stat.isFile()) {
-        if (await safeCopyFile(uri.fsPath, destPath)) copied++;
-      }
-    } catch {
-      // Skip inaccessible paths rather than failing the whole export
-    }
-  }
-
-  showDesktopExportSuccess(targetDir, copied);
-}
-
-/**
- * True when `child` resolves to a location strictly inside `parent`.
- */
-function isInsideDir(parent: string, child: string): boolean {
-  const rel = path.relative(path.resolve(parent), path.resolve(child));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-/**
- * Copies a single file, creating its parent directory first.
- *
- * A locked or otherwise unreadable file returns false instead of throwing, so
- * one bad file cannot abort the rest of the export.
- */
-async function safeCopyFile(src: string, dest: string): Promise<boolean> {
-  try {
-    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-    await fs.promises.copyFile(src, dest);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function copyDirectoryRecursive(src: string, dest: string) {
-  const base = path.basename(src);
-  if (IGNORED_DIRS.has(base)) return;
-
-  await fs.promises.mkdir(dest, { recursive: true });
-  let entries: fs.Dirent[];
-  try {
-    entries = await fs.promises.readdir(src, { withFileTypes: true });
-  } catch {
-    return;
-  }
-
-  for (const entry of entries) {
-    const srcChild = path.join(src, entry.name);
-    const destChild = path.join(dest, entry.name);
-
-    if (entry.isDirectory()) {
-      if (!IGNORED_DIRS.has(entry.name)) {
-        await copyDirectoryRecursive(srcChild, destChild);
-      }
-    } else if (entry.isFile()) {
-      await safeCopyFile(srcChild, destChild);
-    }
-  }
-}
-
-function showDesktopExportSuccess(exportDir: string, count: number) {
-  vscode.window.showInformationMessage(
-    `Exported ${count} item(s) to: ${path.basename(exportDir)}`,
-    'Open Folder'
-  ).then(selection => {
-    if (selection === 'Open Folder') {
-      // env.openExternal() on a directory hands off to Explorer/Finder, which
-      // loses the editor context. Open it as a VS Code window instead.
-      vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(exportDir));
-    }
-  });
-}
-
-export function deactivate() {}

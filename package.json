@@ -1,8 +1,8 @@
 {
   "name": "file-exporter",
   "displayName": "File Exporter (Clipboard & Desktop)",
-  "description": "Export open tabs or explorer selections to your clipboard or desktop.",
-  "version": "1.0.1",
+  "description": "Export open tabs, ticked files or Explorer selections as Markdown, as native OS clipboard files, or to your Desktop.",
+  "version": "2.0.0",
   "publisher": "file-exporter",
   "license": "MIT",
   "engines": {
@@ -14,43 +14,109 @@
   "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "file-exporter-sidebar",
+          "title": "File Exporter",
+          "icon": "resources/file-exporter.svg"
+        }
+      ]
+    },
+    "views": {
+      "file-exporter-sidebar": [
+        {
+          "id": "fileExporter.activeFilesView",
+          "name": "Active & Selected Files"
+        }
+      ]
+    },
     "commands": [
       {
-        "command": "fileExporter.copyOpenFilesToClipboard",
-        "title": "Export: Copy Open Files to Clipboard"
+        "command": "fileExporter.copyContentToClipboard",
+        "title": "Copy File Contents to Clipboard",
+        "category": "Export",
+        "icon": "$(clippy)"
       },
       {
-        "command": "fileExporter.exportOpenFilesToDesktop",
-        "title": "Export: Save Open Files to Desktop"
+        "command": "fileExporter.copyFilesToClipboard",
+        "title": "Copy Files to OS Clipboard",
+        "category": "Export",
+        "icon": "$(files)"
       },
       {
-        "command": "fileExporter.copySelectionToClipboard",
-        "title": "Export: Copy Selected Files/Folders to Clipboard"
+        "command": "fileExporter.exportToDesktop",
+        "title": "Export Files to Desktop",
+        "category": "Export",
+        "icon": "$(desktop-download)"
       },
       {
-        "command": "fileExporter.exportSelectionToDesktop",
-        "title": "Export: Copy Selected Files/Folders to Desktop"
+        "command": "fileExporter.refreshList",
+        "title": "Refresh List",
+        "category": "Export",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "fileExporter.toggleSelectAll",
+        "title": "Select All / Deselect All",
+        "category": "Export",
+        "icon": "$(check-all)"
       }
     ],
     "menus": {
+      "view/title": [
+        {
+          "command": "fileExporter.copyContentToClipboard",
+          "group": "navigation@1",
+          "when": "view == fileExporter.activeFilesView"
+        },
+        {
+          "command": "fileExporter.copyFilesToClipboard",
+          "group": "navigation@2",
+          "when": "view == fileExporter.activeFilesView"
+        },
+        {
+          "command": "fileExporter.exportToDesktop",
+          "group": "navigation@3",
+          "when": "view == fileExporter.activeFilesView"
+        },
+        {
+          "command": "fileExporter.toggleSelectAll",
+          "group": "navigation@4",
+          "when": "view == fileExporter.activeFilesView"
+        },
+        {
+          "command": "fileExporter.refreshList",
+          "group": "navigation@5",
+          "when": "view == fileExporter.activeFilesView"
+        }
+      ],
       "explorer/context": [
         {
-          "command": "fileExporter.copySelectionToClipboard",
+          "command": "fileExporter.copyContentToClipboard",
           "group": "7_export@1"
         },
         {
-          "command": "fileExporter.exportSelectionToDesktop",
+          "command": "fileExporter.copyFilesToClipboard",
           "group": "7_export@2"
+        },
+        {
+          "command": "fileExporter.exportToDesktop",
+          "group": "7_export@3"
         }
       ],
       "editor/title/context": [
         {
-          "command": "fileExporter.copyOpenFilesToClipboard",
+          "command": "fileExporter.copyContentToClipboard",
           "group": "7_export@1"
         },
         {
-          "command": "fileExporter.exportOpenFilesToDesktop",
+          "command": "fileExporter.copyFilesToClipboard",
           "group": "7_export@2"
+        },
+        {
+          "command": "fileExporter.exportToDesktop",
+          "group": "7_export@3"
         }
       ]
     }
