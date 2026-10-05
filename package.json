@@ -5,6 +5,10 @@
   "version": "2.0.0",
   "publisher": "file-exporter",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Abol1644/vscode-file-exporter.git"
+  },
   "engines": {
     "vscode": "^1.75.0"
   },
